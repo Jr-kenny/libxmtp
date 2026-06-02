@@ -21,6 +21,7 @@ pub mod process_welcome;
 mod stream_all;
 mod stream_conversations;
 pub mod stream_messages;
+pub(crate) mod watchdog;
 
 use crate::messages::enrichment::EnrichMessageError;
 #[cfg(any(test, feature = "test-utils"))]
@@ -246,6 +247,12 @@ pub enum SubscribeError {
     /// Enriched Message Error.
     #[error("error occured during subscription {0}")]
     Enriched(#[from] EnrichMessageError),
+    /// Stream liveness watchdog tripped.
+    ///
+    /// No activity arrived within the idle timeout, so the stream was terminated to force
+    /// a reconnect (resuming from the persisted cursor). Retryable.
+    #[error("stream went stale: no activity within the idle timeout")]
+    StreamStale,
 }
 
 impl SubscribeError {
@@ -284,6 +291,7 @@ impl RetryableError for SubscribeError {
             Conversion(c) => retryable!(c),
             Envelope(c) => retryable!(c),
             Enriched(c) => retryable!(c),
+            StreamStale => true,
         }
     }
 }
@@ -307,7 +315,8 @@ impl crate::worker::NeedsDbReconnect for SubscribeError {
             | BoxError(_)
             | Conversion(_)
             | Envelope(_)
-            | Enriched(_) => false,
+            | Enriched(_)
+            | StreamStale => false,
         }
     }
 }
@@ -437,31 +446,82 @@ where
 
         xmtp_common::spawn(Some(rx), async move {
             let cancel = client.context.cancellation_token().clone();
-            let stream = match client
-                .stream_conversations(conversation_type, include_duplicate_dms)
-                .await
-            {
-                Ok(stream) => stream,
-                Err(e) => {
-                    tracing::warn!("Failed to create conversation stream, closing: {}", e);
-                    on_close();
-                    return Ok::<_, SubscribeError>(());
+            let mut ready = Some(tx);
+            // Reconnect loop; see `stream_messages_with_callback` for the rationale.
+            let result = loop {
+                // When this attempt began; the reconnect throttle measures from here so a
+                // long-lived stream reconnects immediately and only a tight loop is paced.
+                let attempt_started = xmtp_common::time::Instant::now();
+                let stream = match client
+                    .stream_conversations(conversation_type, include_duplicate_dms)
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        // Before the first successful subscription, a creation failure is a
+                        // startup failure: propagate it so the caller's setup errors out.
+                        if ready.is_some() {
+                            tracing::warn!("Failed to create conversation stream: {}", e);
+                            break Err(e);
+                        }
+                        // After the stream has been healthy once, a creation failure during
+                        // reconnect is a transient hiccup — back off and retry like a
+                        // stale-trip rather than terminating. Cancellation still wins.
+                        tracing::warn!("Failed to recreate conversation stream, will retry: {}", e);
+                        tokio::select! {
+                            _ = cancel.cancelled() => break Ok(()),
+                            _ = watchdog::watchdog_reconnect_delay_since(attempt_started) => {}
+                        }
+                        continue;
+                    }
+                };
+                let stream =
+                    watchdog::WatchdogStream::new(stream, watchdog::watchdog_idle_timeout());
+                futures::pin_mut!(stream);
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(());
                 }
-            };
-            futures::pin_mut!(stream);
-            let _ = tx.send(());
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    next = stream.next() => match next {
-                        Some(convo) => convo_callback(convo),
-                        None => break,
+
+                let mut stale = false;
+                let mut cancelled = false;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => { cancelled = true; break; }
+                        next = stream.next() => match next {
+                            Some(convo) => {
+                                if matches!(&convo, Err(SubscribeError::StreamStale)) {
+                                    stale = true;
+                                    break;
+                                }
+                                convo_callback(convo);
+                            }
+                            None => break,
+                        }
                     }
                 }
-            }
+
+                // Reconnect only on a watchdog stale-trip; a clean end or cancellation
+                // terminates the loop.
+                if cancelled || !stale {
+                    break Ok(());
+                }
+                tracing::debug!("`stream_conversations` went stale; reconnecting");
+                // Known limitation: re-subscribing drops and recreates the
+                // underlying `LocalEvents` broadcast receiver, which has no replay. Network
+                // welcomes are caught up from the persisted cursor on the new subscription,
+                // but a *locally* created group (`LocalEvents::NewGroup`) broadcast during
+                // this reconnect window is not re-emitted by the stream. The impact is
+                // bounded — the caller created that group and already holds it — so we
+                // accept it here; a future phase that wraps the network sub below the
+                // broadcast (rather than the whole stream) removes the gap.
+                tokio::select! {
+                    _ = cancel.cancelled() => break Ok(()),
+                    _ = watchdog::watchdog_reconnect_delay_since(attempt_started) => {}
+                }
+            };
             tracing::debug!("`stream_conversations` stream ended, dropping stream");
             on_close();
-            Ok::<_, SubscribeError>(())
+            result
         })
     }
 
@@ -509,31 +569,77 @@ where
         xmtp_common::spawn(Some(rx), async move {
             tracing::debug!("stream all messages with callback");
             let cancel = context.cancellation_token().clone();
-            let stream =
-                match StreamAllMessages::new(&context, conversation_type, consent_state).await {
+            let mut ready = Some(tx);
+            // Reconnect loop; see `stream_messages_with_callback` for the rationale.
+            let result = loop {
+                // When this attempt began; the reconnect throttle measures from here so a
+                // long-lived stream reconnects immediately and only a tight loop is paced.
+                let attempt_started = xmtp_common::time::Instant::now();
+                let stream = match StreamAllMessages::new(
+                    &context,
+                    conversation_type,
+                    consent_state.clone(),
+                )
+                .await
+                {
                     Ok(stream) => stream,
                     Err(e) => {
-                        tracing::warn!("Failed to create message stream, closing: {}", e);
-                        on_close();
-                        return Ok::<_, SubscribeError>(());
+                        // Before the first successful subscription, a creation failure is a
+                        // startup failure: propagate it so the caller's setup errors out.
+                        if ready.is_some() {
+                            tracing::warn!("Failed to create message stream: {}", e);
+                            break Err(e);
+                        }
+                        // After the stream has been healthy once, a creation failure during
+                        // reconnect is a transient hiccup — back off and retry like a
+                        // stale-trip rather than terminating. Cancellation still wins.
+                        tracing::warn!("Failed to recreate message stream, will retry: {}", e);
+                        tokio::select! {
+                            _ = cancel.cancelled() => break Ok(()),
+                            _ = watchdog::watchdog_reconnect_delay_since(attempt_started) => {}
+                        }
+                        continue;
                     }
                 };
+                let stream =
+                    watchdog::WatchdogStream::new(stream, watchdog::watchdog_idle_timeout());
+                futures::pin_mut!(stream);
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(());
+                }
 
-            futures::pin_mut!(stream);
-            let _ = tx.send(());
-
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    next = stream.next() => match next {
-                        Some(message) => callback(message),
-                        None => break,
+                let mut stale = false;
+                let mut cancelled = false;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => { cancelled = true; break; }
+                        next = stream.next() => match next {
+                            Some(message) => {
+                                if matches!(&message, Err(SubscribeError::StreamStale)) {
+                                    stale = true;
+                                    break;
+                                }
+                                callback(message);
+                            }
+                            None => break,
+                        }
                     }
                 }
-            }
+
+                // Reconnect only on a watchdog stale-trip; a clean end or cancellation
+                // terminates the loop.
+                if cancelled || !stale {
+                    break Ok(());
+                }
+                tracing::debug!("`stream_all_messages` went stale; reconnecting");
+                tokio::select! {
+                    _ = cancel.cancelled() => break Ok(()),
+                    _ = watchdog::watchdog_reconnect_delay_since(attempt_started) => {}
+                }
+            };
             tracing::debug!("`stream_all_messages` stream ended, dropping stream");
             on_close();
-            Ok::<_, SubscribeError>(())
+            result
         })
     }
 

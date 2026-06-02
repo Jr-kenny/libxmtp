@@ -7,6 +7,7 @@ use crate::{
         d14n_compat::{V3OrD14n, decode_group_message},
         process_message::{ProcessFutureFactory, ProcessMessageFuture},
         stream_messages::StreamGroupMessages,
+        watchdog::{WatchdogStream, watchdog_idle_timeout, watchdog_reconnect_delay_since},
     },
 };
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, future, stream as future_stream};
@@ -153,23 +154,77 @@ where
     let (tx, rx) = oneshot::channel();
 
     xmtp_common::spawn(Some(rx), async move {
-        let stream = match StreamGroupMessages::new(&context, active_conversations.collect()).await
-        {
-            Ok(stream) => stream,
-            Err(e) => {
-                tracing::warn!("Failed to create group message stream, closing: {}", e);
-                on_close();
-                return Ok::<_, SubscribeError>(());
+        let cancel = context.cancellation_token().clone();
+        let groups: Vec<GroupId> = active_conversations.collect();
+        let mut ready = Some(tx);
+        // Reconnect loop. The liveness watchdog terminates a stale (or long-dormant)
+        // stream with `StreamStale`; we re-subscribe — resuming from the persisted cursor,
+        // since `new` reads the last cursor per group — instead of surfacing the close to
+        // the consumer. A clean end (server closed) stops the loop; a creation failure
+        // propagates before the first subscription and retries after it.
+        let result = loop {
+            // When this attempt began; the reconnect throttle measures from here so a
+            // long-lived stream reconnects immediately and only a tight loop is paced.
+            let attempt_started = xmtp_common::time::Instant::now();
+            let stream = match StreamGroupMessages::new(&context, groups.clone()).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    // Before the first successful subscription, a creation failure is a
+                    // startup failure: propagate it so the caller's setup errors out.
+                    if ready.is_some() {
+                        tracing::warn!("Failed to create group message stream: {}", e);
+                        break Err(e);
+                    }
+                    // After the stream has been healthy once, a creation failure during
+                    // reconnect is a transient hiccup — back off and retry like a
+                    // stale-trip rather than terminating. Cancellation still wins.
+                    tracing::warn!("Failed to recreate group message stream, will retry: {}", e);
+                    tokio::select! {
+                        _ = cancel.cancelled() => break Ok(()),
+                        _ = watchdog_reconnect_delay_since(attempt_started) => {}
+                    }
+                    continue;
+                }
+            };
+            let stream = WatchdogStream::new(stream, watchdog_idle_timeout());
+            futures::pin_mut!(stream);
+            // Signal readiness once, on the first successful subscription.
+            if let Some(tx) = ready.take() {
+                let _ = tx.send(());
+            }
+
+            let mut stale = false;
+            let mut cancelled = false;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => { cancelled = true; break; }
+                    next = stream.next() => match next {
+                        Some(message) => {
+                            if matches!(&message, Err(SubscribeError::StreamStale)) {
+                                stale = true;
+                                break;
+                            }
+                            callback(message);
+                        }
+                        None => break,
+                    }
+                }
+            }
+
+            // Reconnect only on a watchdog stale-trip; a clean end or cancellation
+            // terminates the loop.
+            if cancelled || !stale {
+                break Ok(());
+            }
+            tracing::debug!("group message stream went stale; reconnecting");
+            tokio::select! {
+                _ = cancel.cancelled() => break Ok(()),
+                _ = watchdog_reconnect_delay_since(attempt_started) => {}
             }
         };
-        futures::pin_mut!(stream);
-        let _ = tx.send(());
-        while let Some(message) = stream.next().await {
-            callback(message)
-        }
         tracing::debug!("`stream_messages` stream ended, dropping stream");
         on_close();
-        Ok::<_, SubscribeError>(())
+        result
     })
 }
 
