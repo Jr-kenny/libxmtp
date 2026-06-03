@@ -42,11 +42,12 @@ pub enum TaskWorkerError {
 impl NeedsDbReconnect for TaskWorkerError {
     fn needs_db_reconnect(&self) -> bool {
         match self {
-            TaskWorkerError::Storage(s)
-            | TaskWorkerError::Group(crate::groups::GroupError::Storage(s))
-            | TaskWorkerError::DeviceSync(DeviceSyncError::Storage(s)) => s.db_needs_connection(),
-            TaskWorkerError::DeviceSync(_) => false,
-            TaskWorkerError::Group(_) => false,
+            TaskWorkerError::Storage(s) => s.db_needs_connection(),
+            // Forward the full classification instead of structurally matching a
+            // single inner variant: a dropped pool can reach `Group`/`DeviceSync`
+            // as `Db`/`MlsStore`/`Sync`/... too, not only as `Storage`.
+            TaskWorkerError::Group(e) => e.needs_db_reconnect(),
+            TaskWorkerError::DeviceSync(e) => e.needs_db_reconnect(),
             TaskWorkerError::InvalidTaskData { .. } => false,
             TaskWorkerError::InvalidHash { .. } => false,
             TaskWorkerError::ReceiverLocked => false,

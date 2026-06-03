@@ -653,6 +653,14 @@ impl crate::worker::NeedsDbReconnect for GroupError {
             Self::MlsStore(s) => s.needs_db_reconnect(),
             Self::Identity(i) => i.needs_db_reconnect(),
             Self::DeviceSync(d) => d.needs_db_reconnect(),
+            // A dropped pool can be wrapped inside a SyncSummary (in its
+            // publish/post-commit/other/per-message errors); forward it so the
+            // worker reconnects instead of hot-looping on a dead pool.
+            Self::Sync(s) | Self::SyncFailedToWait(s) => s.needs_db_reconnect(),
+            // OpenMLS key-store ops surface a disconnect as a Connection error.
+            Self::SqlKeyStore(sql_key_store::SqlKeyStoreError::Connection(c)) => {
+                c.db_needs_connection()
+            }
             _ => false,
         }
     }

@@ -30,6 +30,33 @@ impl RetryableError for SyncSummary {
     }
 }
 
+impl crate::worker::NeedsDbReconnect for SyncSummary {
+    /// A dropped pool can surface inside any of the summary's error sources.
+    /// Without forwarding it, a `SyncSummary` wrapping a `PoolNeedsConnection`
+    /// error gets `needs_db_reconnect() == false` upstream, so a worker catching
+    /// `GroupError::Sync(_)`/`SyncFailedToWait(_)` retries forever on a dead pool
+    /// instead of dropping to reconnect. Scan every source, including the
+    /// per-message `process.errored` failures (which `is_retryable` deliberately
+    /// skips, but which can still carry a disconnect).
+    fn needs_db_reconnect(&self) -> bool {
+        self.publish_errors.iter().any(|e| e.needs_db_reconnect())
+            || self
+                .post_commit_errors
+                .iter()
+                .any(|e| e.needs_db_reconnect())
+            || self
+                .other
+                .as_ref()
+                .map(|e| e.needs_db_reconnect())
+                .unwrap_or(false)
+            || self
+                .process
+                .errored
+                .iter()
+                .any(|(_, e)| e.needs_db_reconnect())
+    }
+}
+
 impl SyncSummary {
     /// synced a single message successfully
     pub fn single(msg: MessageIdentifier) -> Self {

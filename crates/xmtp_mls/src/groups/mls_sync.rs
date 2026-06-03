@@ -267,6 +267,41 @@ impl RetryableError for GroupMessageProcessingError {
     }
 }
 
+impl crate::worker::NeedsDbReconnect for GroupMessageProcessingError {
+    /// Forward a dropped-pool signal from the storage-bearing variants so a
+    /// disconnect that surfaces during per-message processing (and lands in
+    /// `SyncSummary::process.errored`) is not lost when the worker classifies
+    /// the error. Only the variants that can directly carry a
+    /// `PoolNeedsConnection` are matched; everything else is a non-disconnect
+    /// failure.
+    fn needs_db_reconnect(&self) -> bool {
+        use super::app_data::ProcessMessageWithAppDataError;
+        // The OpenMLS process/merge errors are generic over the key-store error,
+        // which for us is `SqlKeyStoreError`. A dropped pool reaches them as
+        // `StorageError(SqlKeyStoreError::Connection(_))`. These are the MLS
+        // state-I/O paths during per-message processing, so they're the *most*
+        // likely place a mid-processing disconnect surfaces — forward them.
+        fn sql_disconnect(e: &sql_key_store::SqlKeyStoreError) -> bool {
+            matches!(e, sql_key_store::SqlKeyStoreError::Connection(c) if c.db_needs_connection())
+        }
+        match self {
+            Self::Storage(s) => s.db_needs_connection(),
+            Self::Db(c) => c.db_needs_connection(),
+            Self::Identity(i) => i.needs_db_reconnect(),
+            Self::Client(c) => c.db_needs_connection(),
+            Self::ClearPendingCommit(e) => sql_disconnect(e),
+            Self::OpenMlsProcessMessage(ProcessMessageError::StorageError(e)) => sql_disconnect(e),
+            Self::OpenMlsProcessMessageWithAppData(ProcessMessageWithAppDataError::OpenMls(
+                ProcessMessageError::StorageError(e),
+            )) => sql_disconnect(e),
+            Self::MergeStagedCommit(openmls::group::MergeCommitError::StorageError(e)) => {
+                sql_disconnect(e)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl GroupMessageProcessingError {
     pub(crate) fn commit_result(&self) -> CommitResult {
         use super::app_data::ProcessMessageWithAppDataError;
